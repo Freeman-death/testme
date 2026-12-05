@@ -10,6 +10,8 @@ projects/
 ├── libft.py         # libft structure checks and install templates
 └── ft_printf.py     # ft_printf structure checks, install templates and
                      # differential tests against the real printf()
+└── get_next_line.py # get_next_line structure checks, install templates and
+                     # line-comparison tests across BUFFER_SIZE values
 ```
 
 Adding support for a new project means adding one new file in `projects/` that
@@ -83,6 +85,31 @@ for the undefined-behavior `%s` NULL case. Run it in ASan mode with:
 ```bash
 ./tests/run_tests.sh asan
 ```
+
+## get_next_line testing (per en.subject.pdf v14.3)
+
+`testme get_next_line <path>` verifies:
+
+- `get_next_line.c`, `get_next_line_utils.c`, `get_next_line.h` at the root
+- Header declares `char *get_next_line(int fd);`
+- No `lseek()` (forbidden), warns on libft references and possible globals
+- Bonus files (`*_bonus.{c,h}`) get their own suite compiled from the bonus
+  sources only, including an interleaved multi-fd test
+
+After `testme install get_next_line`, `tests/run_tests.sh` compiles the
+sources with `cc -Wall -Wextra -Werror` at `BUFFER_SIZE` 1, 42 and 9999, and
+**without** the flag at all, then checks every returned line (including the
+terminating `\n`) against known file content: multi-line files, missing
+trailing newline, empty file, `\n`-only file, a 100000-char line, a 100-line
+file, invalid fd -> NULL, and reading from stdin. A memory-usage guard reads
+a 32MB file and fails if peak RSS exceeds 2x the file size (whole-file
+buffering). Run with ASan leak checking via:
+
+```
+./tests/run_tests.sh asan
+```
+
+valgrind (`--leak-check=full`) runs automatically when installed.
 
 ## Project Structure (per subject.md)
 
