@@ -268,130 +268,207 @@ RUN_TESTS_SH = r"""#!/bin/bash
 # 9999) and without the flag at all, and checks every returned line against
 # known expected content: multi-line files, missing trailing newline, empty
 # file, '\n'-only file, huge lines, 100-line files, invalid fd -> NULL,
-# reading from stdin. Bonus files (if present) get an interleaved
-# multi-fd run.
+# reading from stdin, and a 32MB memory-usage guard. Bonus files (if
+# present) get an interleaved multi-fd run.
 
 MODE="${1:-normal}"
 cd "$(dirname "$0")/.." || exit 1
 
+LINE="────────────────────────────────────────────────────────"
 BASE_FLAGS="-Wall -Wextra -Werror -I."
 SRCS="get_next_line.c get_next_line_utils.c"
 HDRS=$(find . -maxdepth 2 -name 'get_next_line*.h' -not -path './tests/*')
 
+# watchdog: kill a harness run that takes > 120s (broken implementations
+# can loop forever). perl exists on macOS and virtually every Linux.
+with_timeout () {
+    perl -e 'alarm shift; exec @ARGV' 120 "$@"
+}
+
+# results table: one entry per suite run
+RESULT_ROWS=()
 fail=0
+
+record () {  # record <suite> <status(0/1)>
+    if [ "$2" -eq 0 ]; then
+        RESULT_ROWS+=("  $1  PASS")
+    else
+        RESULT_ROWS+=("  $1  FAIL")
+        fail=1
+    fi
+}
+
 run_suite () {
-    local label="$1" srcs="$2" extra_flags="$3"
+    local label="$1" srcs="$2" extra_flags="$3" tag="$4"
     local bin="/tmp/gnl_test_${label// /_}"
 
     if ! gcc $BASE_FLAGS $extra_flags -DBUFFER_SIZE=42 $srcs tests/main.c \
             -o "$bin" 2>/tmp/gnl_cc.log; then
-        echo "❌ [$label] compilation failed:"
-        cat /tmp/gnl_cc.log
-        fail=1
+        echo "$LINE"
+        echo " COMPILATION FAILED ($tag)"
+        echo "$LINE"
+        echo "The tester could not compile your code with:"
+        echo "  gcc -Wall -Wextra -Werror -DBUFFER_SIZE=42 $srcs tests/main.c"
+        echo
+        cat /tmp/gnl_cc.log | sed 's/^/    /'
+        record "$tag" 1
         return
     fi
 
     for bs in 1 42 9999; do
-        if ! "$bin" file "$bs"; then fail=1; fi
+        echo "$LINE"
+        echo " SUITE  file reading  ·  BUFFER_SIZE=$bs$tag"
+        echo "$LINE"
+        with_timeout "$bin" file "$bs"; status=$?
+        if [ $status -ge 124 ] && [ $status -le 150 ]; then
+            echo "  ⏱️  TIMEOUT: the test did not finish in 120s — your"
+            echo "     get_next_line is likely stuck in an infinite loop."
+        fi
+        record "  file reading  ·  BUFFER_SIZE=$(printf '%-7s' $bs)$tag" $status
     done
-    if ! "$bin" edge 42; then fail=1; fi
-    STDIN_FIXTURE="first stdin line\n\nthird\nlast line no newline"
-    if ! printf "$STDIN_FIXTURE" | "$bin" stdin "$bs"; then fail=1; fi
-    if [ "$label" = "mandatory" ] && [ "$bs" = "42" ]; then
-        if ! "$bin" mem 42; then fail=1; fi
+    echo "$LINE"
+    echo " SUITE  edge cases$tag"
+    echo "$LINE"
+    with_timeout "$bin" edge 42; status=$?
+    record "  edge cases (empty, \\n-only, invalid fd)$tag" $status
+    echo "$LINE"
+    echo " SUITE  stdin$tag"
+    echo "$LINE"
+    printf 'first stdin line\n\nthird\nlast line no newline' | with_timeout "$bin" stdin 42
+    record "  stdin$tag" $?
+    if [ "$label" = "mandatory" ]; then
+        echo "$LINE"
+        echo " SUITE  memory usage  ·  32MB file$tag"
+        echo "$LINE"
+        with_timeout "$bin" mem 42; status=$?
+        record "  memory usage (32MB file, peak RSS guard)$tag" $status
     fi
     rm -f "$bin"
 }
 
-echo "🧪 get_next_line test suites"
+echo "$LINE"
+echo " get_next_line — TestMe"
+echo "$LINE"
 
 # 1. Mandatory part, several buffer sizes
-run_suite "mandatory" "$SRCS" ""
+run_suite "mandatory" "$SRCS" "" "  ·  mandatory"
 
 # 2. Must also compile WITHOUT -D BUFFER_SIZE (default in the header)
+echo "$LINE"
+echo " SUITE  compile without -D BUFFER_SIZE (header default)"
+echo "$LINE"
 if gcc $BASE_FLAGS $SRCS tests/main.c -o /tmp/gnl_test_noflag \
         2>/tmp/gnl_cc.log; then
-    if /tmp/gnl_test_noflag edge 42 && \
-       printf 'first stdin line\n\nthird\nlast line no newline' | \
-           /tmp/gnl_test_noflag stdin 42; then
-        :
-    else
-        fail=1
-    fi
+    edge_ok=1; stdin_ok=1
+    with_timeout /tmp/gnl_test_noflag edge 42 || edge_ok=0
+    printf 'first stdin line\n\nthird\nlast line no newline' | \
+        with_timeout /tmp/gnl_test_noflag stdin 42 || stdin_ok=0
     rm -f /tmp/gnl_test_noflag
+    if [ $edge_ok -eq 1 ] && [ $stdin_ok -eq 1 ]; then
+        record "  compile without -D BUFFER_SIZE" 0
+    else
+        record "  compile without -D BUFFER_SIZE" 1
+    fi
 else
-    echo "❌ [no -D flag] compilation failed - the header must define a"
-    echo "   default BUFFER_SIZE so the project builds without the flag:"
-    cat /tmp/gnl_cc.log
-    fail=1
+    echo "The subject requires the project to compile WITHOUT -D BUFFER_SIZE."
+    echo "Add a default in get_next_line.h, e.g.:"
+    echo
+    echo "    # ifndef BUFFER_SIZE"
+    echo "    #  define BUFFER_SIZE 42"
+    echo "    # endif"
+    echo
+    sed 's/^/    /' /tmp/gnl_cc.log
+    record "  compile without -D BUFFER_SIZE" 1
 fi
 
 # 3. Bonus part: compile ONLY the _bonus sources and run the multi-fd tests
 BONUS_SRCS=$(ls ./get_next_line_bonus.c ./get_next_line_utils_bonus.c \
     ./*_bonus.c 2>/dev/null | sort -u)
 if [ -n "$BONUS_SRCS" ]; then
-    echo "── bonus part (multiple fds, single static) ──"
-    run_suite "bonus" "$BONUS_SRCS" "-DGNL_BONUS"
+    run_suite "bonus" "$BONUS_SRCS" "-DGNL_BONUS" "  ·  bonus"
 else
-    echo "ℹ️  No *_bonus.c files - skipping bonus tests"
+    echo "ℹ️  No *_bonus.c files - bonus part not tested"
+    RESULT_ROWS+=("  bonus (multi-fd)                                      SKIPPED")
 fi
 
+# ASan / leak run
 if [ "$MODE" = "asan" ]; then
-    echo "🧪 ASan/LSan run at BUFFER_SIZE=42"
+    echo "$LINE"
+    echo " SUITE  AddressSanitizer + leak check  ·  BUFFER_SIZE=42"
+    echo "$LINE"
     # -fsanitize=leak is unsupported on macOS/arm64; plain ASan still
     # reports leaks on glibc Linux and catches overflows everywhere.
     if gcc $BASE_FLAGS -g -fsanitize=address -DBUFFER_SIZE=42 \
             $SRCS tests/main.c -o /tmp/gnl_test_asan 2>/tmp/gnl_cc.log; then
+        asan_fail=0
         for m in file edge; do
-            ASAN_OPTIONS=detect_leaks=1 /tmp/gnl_test_asan "$m" 42 || fail=1
+            ASAN_OPTIONS=detect_leaks=1 /tmp/gnl_test_asan "$m" 42 || asan_fail=1
         done
         printf 'first stdin line\n\nthird\nlast line no newline' | \
-            ASAN_OPTIONS=detect_leaks=1 /tmp/gnl_test_asan stdin 42 || fail=1
+            ASAN_OPTIONS=detect_leaks=1 /tmp/gnl_test_asan stdin 42 || asan_fail=1
         rm -f /tmp/gnl_test_asan
+        record "  ASan + leak check" $asan_fail
     else
-        echo "❌ ASan compilation failed:"
-        cat /tmp/gnl_cc.log
-        fail=1
+        echo "ASan compilation failed:"
+        sed 's/^/    /' /tmp/gnl_cc.log
+        record "  ASan + leak check" 1
     fi
 fi
 
-# 4. Memory-usage guard: the subject says to read as little as possible.
-# A 10MB file must NOT end up fully buffered: peak RSS is checked in the
-# harness itself (getrusage) for the big-file suite.
+# valgrind leak check (when available)
 if command -v valgrind >/dev/null 2>&1; then
-    echo "🧪 valgrind leak check (BUFFER_SIZE=42)"
+    echo "$LINE"
+    echo " SUITE  valgrind leak check  ·  BUFFER_SIZE=42"
+    echo "$LINE"
     if gcc $BASE_FLAGS -g -DBUFFER_SIZE=42 $SRCS tests/main.c \
             -o /tmp/gnl_test_vg 2>/tmp/gnl_cc.log; then
         valgrind --leak-check=full --error-exitcode=9 \
             /tmp/gnl_test_vg file 42 >/tmp/gnl_vg.log 2>&1
         vg_status=$?
         if [ $vg_status -ne 0 ]; then
-            echo "❌ valgrind reported errors (leaks or invalid accesses):"
+            echo "valgrind reported errors (leaks or invalid accesses):"
             grep -E "ERROR SUMMARY|definitely lost|indirectly lost|possibly lost" \
-                /tmp/gnl_vg.log | head -10
-            fail=1
-        else
-            echo "   ✅ valgrind: no leaks, no invalid accesses"
+                /tmp/gnl_vg.log | head -10 | sed 's/^/    /'
         fi
+        record "  valgrind (leaks + invalid accesses)" $vg_status
         rm -f /tmp/gnl_test_vg
     else
-        echo "❌ valgrind-target compilation failed:"
-        cat /tmp/gnl_cc.log
-        fail=1
+        echo "valgrind-target compilation failed:"
+        sed 's/^/    /' /tmp/gnl_cc.log
+        record "  valgrind (leaks + invalid accesses)" 1
     fi
 fi
 
+# Final recap
+echo
+echo "══════════════════════════════════════════════════════════"
+echo " RESULT SUMMARY"
+echo "══════════════════════════════════════════════════════════"
+for row in "${RESULT_ROWS[@]}"; do echo "$row"; done
+echo "══════════════════════════════════════════════════════════"
+if [ $fail -eq 0 ]; then
+    echo "🎉 ALL TESTS PASSED"
+else
+    echo "💥 SOME SUITES FAILED — see the failure details above each"
+    echo "   suite's summary line (expected vs got)."
+fi
 exit $fail
 """
 
-TEST_MAIN_C = r"""/* get_next_line test harness.
+TEST_MAIN_C = r"""/* get_next_line test harness - gradeMe-style output.
+ *
  * Modes:
  *   ./a.out file <buffer_size>          - file-based line comparison
  *   ./a.out edge <buffer_size>          - edge cases + invalid fd
+ *   ./a.out mem  <buffer_size>          - 32MB memory-usage guard
  *   ./a.out stdin <buffer_size> < text  - reading from stdin
  * Compile with -DGNL_BONUS to enable the interleaved multi-fd test.
+ *
+ * Output format: every test is listed as "[n/N] name ......... OK",
+ * failures print an "expected vs got" diff block at the end of the run.
  */
 #include <stdio.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 #include <fcntl.h>
@@ -403,19 +480,73 @@ TEST_MAIN_C = r"""/* get_next_line test harness.
 #include "get_next_line.h"
 #endif
 
+# define MAX_DETAILS 64
+
+typedef struct s_detail {
+	char	text[512];
+} t_detail;
+
+static int g_index = 0;
 static int g_total = 0;
 static int g_passed = 0;
+static int g_failed = 0;
+static t_detail g_details[MAX_DETAILS];
+static int g_n_details = 0;
 
-static void report(const char *label, int ok)
+static void add_detail(const char *fmt, ...)
 {
+	va_list ap;
+	t_detail *d;
+
+	if (g_n_details >= MAX_DETAILS)
+		return;
+	d = &g_details[g_n_details++];
+	va_start(ap, fmt);
+	vsnprintf(d->text, sizeof(d->text), fmt, ap);
+	va_end(ap);
+}
+
+static void finish_test(const char *label, int ok)
+{
+	g_index++;
 	g_total++;
 	if (ok)
 	{
 		g_passed++;
-		printf("✅ [%s] ok\n", label);
+		printf("[%2d] %-55s OK\n", g_index, label);
 	}
 	else
-		printf("❌ [%s] FAILED\n", label);
+	{
+		g_failed++;
+		printf("[%2d] %-55s FAIL\n", g_index, label);
+	}
+}
+
+static void print_details(void)
+{
+	int i;
+
+	if (g_n_details == 0)
+		return;
+	printf("\n  ── failure details ──────────────────────────────────\n");
+	i = 0;
+	while (i < g_n_details)
+	{
+		printf("  %s\n", g_details[i].text);
+		i++;
+	}
+	if (g_n_details >= MAX_DETAILS)
+		printf("  ... (details truncated)\n");
+	printf("\n");
+}
+
+static void suite_summary(void)
+{
+	printf("\n  %d/%d tests passed\n", g_passed, g_total);
+	if (g_failed == 0)
+		printf("  ✅ suite OK\n\n");
+	else
+		printf("  ❌ suite FAILED — details above\n\n");
 }
 
 static void write_file(const char *path, const char *data, size_t len)
@@ -430,13 +561,14 @@ static void write_file(const char *path, const char *data, size_t len)
 	fclose(f);
 }
 
-/* Compare every gnl line of fd against the expected NULL-terminated list
- * (each entry WITHOUT its '\n'; it is re-appended per subject rules),
- * then require a final NULL. */
+/* Compare every gnl line of fd against the expected list (each entry
+ * WITHOUT its '\n'; it is re-appended per subject rules), then require a
+ * final NULL. Records per-line diffs into the details buffer. */
 static void check_lines(const char *label, int fd,
 		const char **expected, int n_expected, int trailing_newline)
 {
 	char *line;
+	char exp_repr[128];
 	int i;
 	int ok = 1;
 	size_t want_len;
@@ -448,8 +580,17 @@ static void check_lines(const char *label, int fd,
 		line = get_next_line(fd);
 		if (!line)
 		{
-			printf("   line %d: got NULL, expected \"%s\"\n",
-				i + 1, expected[i]);
+			snprintf(exp_repr, sizeof(exp_repr), "%s%s",
+				expected[i],
+				(i == n_expected - 1 && !trailing_newline)
+					? "" : "\\n");
+			add_detail("✗ %s, case: line %d/%d", label, i + 1,
+				n_expected);
+			add_detail("    expected: \"%s\" (len %zu)",
+				exp_repr, strlen(expected[i])
+				+ ((i == n_expected - 1 && !trailing_newline)
+					? 0 : 1));
+			add_detail("    got     : NULL");
 			ok = 0;
 			break;
 		}
@@ -459,20 +600,37 @@ static void check_lines(const char *label, int fd,
 		got_len = strlen(line);
 		if (got_len != want_len)
 		{
-			printf("   line %d: length %zu, expected %zu\n",
-				i + 1, got_len, want_len);
+			snprintf(exp_repr, sizeof(exp_repr), "%s%s",
+				expected[i],
+				(i == n_expected - 1 && !trailing_newline)
+					? "" : "\\n");
+			add_detail("✗ %s, case: line %d/%d (length)",
+				label, i + 1, n_expected);
+			add_detail("    expected: \"%s\" (len %zu)",
+				exp_repr, want_len);
+			add_detail("    got     : \"%s\" (len %zu)", line,
+				got_len);
 			ok = 0;
 		}
 		else if (memcmp(line, expected[i], strlen(expected[i])) != 0)
 		{
-			printf("   line %d: got \"%s\", expected \"%s\"\n",
-				i + 1, line, expected[i]);
+			snprintf(exp_repr, sizeof(exp_repr), "%s%s",
+				expected[i],
+				(i == n_expected - 1 && !trailing_newline)
+					? "" : "\\n");
+			add_detail("✗ %s, case: line %d/%d (content)",
+				label, i + 1, n_expected);
+			add_detail("    expected: \"%s\"", exp_repr);
+			add_detail("    got     : \"%s\"", line);
 			ok = 0;
 		}
 		else if (!(i == n_expected - 1 && !trailing_newline)
 			&& line[got_len - 1] != '\n')
 		{
-			printf("   line %d: missing terminating '\\n'\n", i + 1);
+			add_detail("✗ %s, case: line %d/%d (terminating "
+				"'\\n' missing)", label, i + 1, n_expected);
+			add_detail("    expected: \"%s\\n\"", expected[i]);
+			add_detail("    got     : \"%s\"", line);
 			ok = 0;
 		}
 		free(line);
@@ -481,11 +639,13 @@ static void check_lines(const char *label, int fd,
 	line = get_next_line(fd);
 	if (line != NULL)
 	{
-		printf("   expected NULL at EOF, got \"%s\"\n", line);
+		add_detail("✗ %s, case: after the last line", label);
+		add_detail("    expected: NULL (nothing left to read)");
+		add_detail("    got     : \"%s\"", line);
 		ok = 0;
 		free(line);
 	}
-	report(label, ok);
+	finish_test(label, ok);
 }
 
 static void test_basic_file(void)
@@ -501,7 +661,8 @@ static void test_basic_file(void)
 	fd = open(path, O_RDONLY);
 	if (fd < 0)
 	{
-		report("open test file", 0);
+		finish_test("mixed file, no trailing newline", 0);
+		add_detail("✗ could not open the test file (harness error)");
 		return;
 	}
 	check_lines("mixed file, no trailing newline", fd, expected, 5, 0);
@@ -512,12 +673,12 @@ static void test_trailing_newline(void)
 {
 	const char *path = "/tmp/gnl_test_nl.txt";
 	const char *expected[] = {"one", "two", "three"};
-	const char *content = "one\ntwo\nthree\n";
 	int fd;
 
-	write_file(path, content, strlen(content));
+	write_file(path, "one\ntwo\nthree\n", 14);
 	fd = open(path, O_RDONLY);
-	check_lines("three lines with trailing newline", fd, expected, 3, 1);
+	check_lines("three lines with trailing newline", fd, expected, 3,
+		1);
 	close(fd);
 }
 
@@ -544,10 +705,13 @@ static void test_empty_file(void)
 	fd = open(path, O_RDONLY);
 	line = get_next_line(fd);
 	ok = (line == NULL);
+	if (!ok)
+		add_detail("✗ empty file, case: first call\n"
+			"    expected: NULL\n    got     : \"%s\"", line);
 	if (line)
 		free(line);
 	close(fd);
-	report("empty file returns NULL", ok);
+	finish_test("empty file returns NULL", ok);
 }
 
 static void test_long_line(void)
@@ -576,10 +740,12 @@ static void test_long_line(void)
 	{
 		expected[0] = long_line;
 		expected[1] = "END";
-		check_lines("100000-char line + END (bigger than buffer)", fd,
-			expected, 2, 1);
+		check_lines("100000-char line + END (bigger than buffer)",
+			fd, expected, 2, 1);
 		close(fd);
 	}
+	else
+		finish_test("100000-char line + END (bigger than buffer)", 0);
 	free(content);
 	free(long_line);
 }
@@ -635,16 +801,20 @@ static void test_invalid_fd(void)
 	line = get_next_line(-1);
 	if (line != NULL)
 	{
+		add_detail("✗ invalid fd, case: fd = -1\n"
+			"    expected: NULL\n    got     : \"%s\"", line);
 		ok = 0;
 		free(line);
 	}
 	line = get_next_line(1000);
 	if (line != NULL)
 	{
+		add_detail("✗ invalid fd, case: fd = 1000 (never opened)\n"
+			"    expected: NULL\n    got     : \"%s\"", line);
 		ok = 0;
 		free(line);
 	}
-	report("invalid fd (-1, unopened 1000) returns NULL", ok);
+	finish_test("invalid fd (-1, unopened 1000) returns NULL", ok);
 }
 
 static void test_stdin(void)
@@ -673,7 +843,7 @@ static void test_multiple_fds(void)
 	fb = open(path_b, O_RDONLY);
 	if (fa < 0 || fb < 0)
 	{
-		report("multi-fd open", 0);
+		finish_test("interleaved reads from two fds (bonus)", 0);
 		return;
 	}
 	for (i = 0; i < 2; i++)
@@ -681,21 +851,31 @@ static void test_multiple_fds(void)
 		char want_a[64];
 		char want_b[64];
 
-		sprintf(want_a, "%s\n", exp_a[i]);
-		sprintf(want_b, "%s\n", exp_b[i]);
+		sprintf(want_a, "%s\\n", exp_a[i]);
+		sprintf(want_b, "%s\\n", exp_b[i]);
 		line = get_next_line(fa);
-		if (!line || strcmp(line, want_a) != 0)
+		if (!line || !(strlen(line) == strlen(exp_a[i]) + 1
+				&& strncmp(line, exp_a[i], strlen(exp_a[i]))
+					== 0
+				&& line[strlen(line) - 1] == '\n'))
 		{
-			printf("   fd A line %d: got %s, expected %s",
-				i + 1, line ? line : "NULL", want_a);
+			add_detail("✗ interleaved fds, case: fd A line %d",
+				i + 1);
+			add_detail("    expected: \"%s\"", want_a);
+			add_detail("    got     : %s", line ? line : "NULL");
 			ok = 0;
 		}
 		free(line);
 		line = get_next_line(fb);
-		if (!line || strcmp(line, want_b) != 0)
+		if (!line || !(strlen(line) == strlen(exp_b[i]) + 1
+				&& strncmp(line, exp_b[i], strlen(exp_b[i]))
+					== 0
+				&& line[strlen(line) - 1] == '\n'))
 		{
-			printf("   fd B line %d: got %s, expected %s",
-				i + 1, line ? line : "NULL", want_b);
+			add_detail("✗ interleaved fds, case: fd B line %d",
+				i + 1);
+			add_detail("    expected: \"%s\"", want_b);
+			add_detail("    got     : %s", line ? line : "NULL");
 			ok = 0;
 		}
 		free(line);
@@ -703,12 +883,14 @@ static void test_multiple_fds(void)
 	line = get_next_line(fa);
 	if (line != NULL)
 	{
+		add_detail("✗ interleaved fds, case: fd A after last line\n"
+			"    expected: NULL\n    got     : \"%s\"", line);
 		ok = 0;
 		free(line);
 	}
 	close(fa);
 	close(fb);
-	report("interleaved reads from two fds (bonus)", ok);
+	finish_test("interleaved reads from two fds (bonus)", ok);
 }
 #endif /* GNL_BONUS */
 
@@ -726,11 +908,12 @@ static void test_memory_usage(void)
 	char chunk[65];
 	int ok = 1;
 
-	/* 32MB file, ~64-byte lines */
+	/* 32MB file, 64 chars + '\n' per line */
 	f = fopen(path, "w");
 	if (!f)
 	{
-		report("mem: create big file", 0);
+		finish_test("memory usage (32MB file, read-as-little)",
+			0);
 		return;
 	}
 	memset(chunk, 'x', sizeof(chunk) - 1);
@@ -742,29 +925,32 @@ static void test_memory_usage(void)
 	fd = open(path, O_RDONLY);
 	if (fd < 0)
 	{
-		report("mem: open big file", 0);
+		finish_test("memory usage (32MB file, read-as-little)",
+			0);
 		return;
 	}
-	while ((line = get_next_line(fd)) != NULL)
+	while ((line = get_next_line(fd)) != NULL && lines < 100000000)
 	{
 		if (strlen(line) != 65 && strlen(line) != 64)
 		{
 			bad_len++;
 			if (bad_len <= 3)
-				printf("   unexpected line length %zu\n",
-					strlen(line));
-			else if (bad_len == 4)
-				printf("   ... (further length mismatches "
-					"suppressed)\n");
+				add_detail("✗ mem test, case: line %zu "
+					"(length)", lines + 1);
 			ok = 0;
 		}
 		free(line);
 		lines++;
 	}
 	close(fd);
+	if (bad_len > 3)
+		add_detail("    ... %zu further length mismatches "
+			"suppressed", bad_len - 3);
 	if (lines == 0)
 	{
-		printf("   no lines read from the big file\n");
+		add_detail("✗ mem test, case: read loop\n"
+			"    expected: lines read from the file\n"
+			"    got     : 0 lines (first call returned NULL)");
 		ok = 0;
 	}
 
@@ -776,15 +962,29 @@ static void test_memory_usage(void)
 #ifndef __APPLE__
 	peak *= 1024;
 #endif
-	printf("   read %zu lines, peak RSS %.1f MB\n",
-		lines, (double)peak / (1024.0 * 1024.0));
 	if (peak > (long)(2 * file_size))
 	{
-		printf("   peak RSS exceeds 2x the file size - the whole file is\n");
-		printf("   likely being buffered instead of read line by line\n");
+		add_detail("✗ mem test, case: peak memory\n"
+			"    expected: peak RSS below %.0f MB "
+			"(read little per call)\n"
+			"    got     : %.1f MB — the whole file is likely "
+			"being buffered",
+			(double)(2 * file_size) / (1024.0 * 1024.0),
+			(double)peak / (1024.0 * 1024.0));
 		ok = 0;
 	}
-	report("memory usage (32MB file, read-as-little-as-possible)", ok);
+	{
+		char info[160];
+
+		snprintf(info, sizeof(info),
+			"    info: read %zu lines, peak RSS %.1f MB",
+			lines, (double)peak / (1024.0 * 1024.0));
+		if (!ok)
+			add_detail("%s", info);
+		else
+			printf("      (%s)\n", info + 11);
+	}
+	finish_test("memory usage (32MB file, read-as-little)", ok);
 }
 
 int main(int argc, char **argv)
@@ -796,13 +996,17 @@ int main(int argc, char **argv)
 	(void)bs; /* the buffer size is set at compile time; argv keeps the
 		     runner output readable */
 
-	printf("🧪 get_next_line tests (BUFFER_SIZE=%d)\n\n", bs);
-
 	if (argc < 2)
 	{
-		printf("usage: %s [file|edge|stdin] <buffer_size>\n", argv[0]);
+		printf("usage: %s [file|edge|mem|stdin] <buffer_size>\n",
+			argv[0]);
 		return (1);
 	}
+
+	g_index = 0;
+	g_total = 0;
+	g_passed = 0;
+	g_failed = 0;
 
 	if (strcmp(argv[1], "file") == 0)
 	{
@@ -836,14 +1040,8 @@ int main(int argc, char **argv)
 	test_multiple_fds();
 #endif
 
-	printf("\n=== get_next_line results: %d/%d passed ===\n",
-		g_passed, g_total);
-	if (g_passed == g_total)
-	{
-		printf("🎉 All tests passed!\n");
-		return (0);
-	}
-	printf("💥 Some tests failed.\n");
-	return (1);
+	print_details();
+	suite_summary();
+	return (g_failed == 0 ? 0 : 1);
 }
 """
